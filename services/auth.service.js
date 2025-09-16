@@ -1,57 +1,94 @@
-const bcrypt = require('bcrypt');
-const jwt = require('jsonwebtoken');
-const User = require('../models/user.model');
-const Token = require('../models/token.model');
-const OTP = require('../models/otp.model');
-const { sendOtpEmail } = require('./mailer.service');
+// services/auth.service.js
+const User = require("../models/user.model");
+// const { User } = require("../models/user.model"); // adjust path
+const jwt = require("jsonwebtoken");
+const nodemailer = require("nodemailer");
+const crypto = require("crypto");
 
-const generateOtp = () => Math.floor(100000 + Math.random() * 900000).toString();
+// In-memory OTP storage (use DB in real projects)
+let otpStore = {};
 
+// Nodemailer transporter (configure with Gmail SMTP or other)
+const transporter = nodemailer.createTransport({
+  service: "gmail",
+  auth: {
+    user: process.env.EMAIL_USER, // your email
+    pass: process.env.EMAIL_PASS, // your app password
+  },
+});
 
-const registerUser = async ({ name, email, password }) => {
-  const hashedPassword = await bcrypt.hash(password, 10);
-  const user = await User.create({ name, email, password: hashedPassword });
+// Generate 6-digit OTP
+function generateOtp() {
+  return Math.floor(100000 + Math.random() * 900000).toString();
+}
 
+// ====== Register User ======
+exports.registerUser = async (data) => {
+  const { email, password } = data;
+
+  // Check if user already exists
+  const existingUser = await User.findOne({ where: { email } });
+  // console.log("hiii", data);
+
+  if (existingUser) throw new Error("User already exists");
+
+  // Create user
+  const user = await User.create({ email, password });
+
+  // Generate OTP
   const otp = generateOtp();
-  const expiresAt = new Date(Date.now() + 5 * 60 * 1000); // 5 minutes
+  otpStore[email] = otp;
 
-  await OTP.create({ email, otp, expiresAt });
-  await sendOtpEmail(email, otp);
+  // Send OTP
+  await transporter.sendMail({
+    from: process.env.EMAIL_USER,
+    to: email,
+    subject: "Verify your account",
+    text: `Your OTP is ${otp}`,
+  });
 
   return user;
 };
 
-const loginUser = async ({ email, password }) => {
+// ====== Login User ======
+exports.loginUser = async (data) => {
+  const { email, password } = data;
+  console.log("emeil", email);
   const user = await User.findOne({ where: { email } });
-  if (!user) throw new Error('User not found');
+  if (!user) throw new Error("User not found");
 
-  const match = await bcrypt.compare(password, user.password);
-  if (!match) throw new Error('Invalid password');
+  if (user.password !== password) throw new Error("Invalid password");
 
+  // Generate OTP
   const otp = generateOtp();
-  const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
+  otpStore[email] = otp;
 
-  await OTP.create({ email, otp, expiresAt });
-  await sendOtpEmail(email, otp);
+  // Send OTP
+  await transporter.sendMail({
+    from: process.env.EMAIL_USER,
+    to: email,
+    subject: "Login OTP",
+    text: `Your OTP is ${otp}`,
+  });
 
   return user;
 };
 
-const verifyOtp = async ({ email, otp }) => {
-  const otpEntry = await OTP.findOne({ where: { email, otp } });
+// ====== Verify OTP ======
+exports.verifyOtp = async (data) => {
+  const { email, otp } = data;
 
-  if (!otpEntry || otpEntry.expiresAt < new Date()) {
-    throw new Error('Invalid or expired OTP');
+  if (!otpStore[email] || otpStore[email] !== otp) {
+    throw new Error("Invalid or expired OTP");
   }
 
-  await OTP.destroy({ where: { email } });
+  // Clear OTP after verification
+  delete otpStore[email];
 
-  const user = await User.findOne({ where: { email } });
-  const token = jwt.sign({ id: user.id }, process.env.JWT_SECRET, { expiresIn: '1h' });
-
-  await Token.create({ token, userId: user.id });
+  // Generate JWT token
+  const token = jwt.sign({ email }, process.env.JWT_SECRET, {
+    expiresIn: "1h",
+  });
 
   return token;
 };
-
-module.exports = { registerUser, loginUser, verifyOtp };
